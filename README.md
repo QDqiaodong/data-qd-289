@@ -106,6 +106,74 @@ while True:
     # still-valid catalog from the last fully successful batch.
 ```
 
+### Sharing one worker pool across a batch
+
+By default the managed runner executes one selected tree at a time. Pass
+`worker_limit` together with `root_process_limits` (both require
+`managed=True`) to let the selected trees of one batch overlap under a
+single live-process ceiling:
+
+```python
+from impact import Checks
+
+# a_tree.py:  from impact import delegate
+#             delegate("a_middle.py")     # a_middle.py delegates a_leaf.py
+# b_tree.py:  from impact import delegate
+#             delegate("b_one.py")
+#             delegate("b_two.py")
+# z_peer.py:  import z_dep
+#             z_dep.value()
+
+checks = Checks(project, project / "coverage.json",
+                ("a_tree.py", "b_tree.py", "z_peer.py"), managed=True,
+                worker_limit=4,
+                root_process_limits={"a_tree.py": 3, "b_tree.py": 3,
+                                     "z_peer.py": 1})
+result = checks.run(changed)
+print(checks.peak_workers)   # most processes actually alive at once, last batch
+```
+
+`worker_limit` (an integer 1–16) caps how many managed processes of the
+whole batch are alive at the same moment; a process holds its seat from
+spawn until the runner has confirmed it really exited. `root_process_limits`
+must name exactly the suite roots and gives each root a *cumulative*
+acceptance budget (1 up to `worker_limit`) for the run: the root itself
+plus every accepted `delegate` call of its tree counts once, and the count
+is never refunded when a process exits — delegating past it raises
+`ValueError` and fails the root even when the script catches it. Seats
+therefore measure *concurrency at one instant*, while the per-root limit
+measures *how much work a tree may start in total*; ordinary `subprocess`
+children of the scripts follow the usual managed rules and take no pool
+seats. Both parameters must be passed together, and invalid values raise
+`ValueError` before anything starts.
+
+Selection is unchanged: the same `managed-1` catalog drives it, so a pool
+run reuses evidence from a plain managed run and vice versa. A root queued
+behind others burns none of its five seconds — the deadline still starts
+with its root process. Roots are scheduled in suite order: a root is
+guaranteed seats only while its whole remaining declared need (its limit
+minus its already-exited processes) fits next to the other guaranteed
+roots, so a root that cannot be honored yet waits without blocking later,
+lighter roots, and every started tree always finds seats for its accepted
+descendants. One tree's failure cancels only that tree — its unstarted
+requests are dropped and its live processes are killed and reaped — while
+the other roots keep running on the returned seats.
+
+`peak_workers` reports the actual live-process peak of the most recently
+returned batch (0 before the first run or after a batch that started
+nothing), so the operator on duty can check real ceiling usage instead of
+guessing. A failed batch still leaves the catalog untouched: fix the
+failing script and call `run` again, and selection keeps following the
+last successful coverage.
+
+```python
+result = checks.run({"a_tree.py"})
+if result.failed:
+    # Repair the roots named in result.failed, then retry; the previous
+    # successful coverage still drives selection for every root.
+    result = checks.run({"a_tree.py"})
+```
+
 
 ## Artifact pipelines
 
