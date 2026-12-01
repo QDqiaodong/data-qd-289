@@ -171,6 +171,121 @@ candidate copies, live as ordinary files under `store/payload/`; their
 inode-deduped `st_size` sum never exceeds the budget, so operators can verify
 usage straight from the filesystem. Metadata stays outside that directory.
 
+## Retrying one approved release with `artifact_release`
+
+`read_published` always serves the newest successful publication, so if CI
+publishes twice while a deployer is retrying a transfer, the deployment can
+lose the exact approved set — or switch after the sender gave up on a lost
+answer. `artifact_release` binds the newest successful CI publication at
+`begin` time into one idempotent, retryable delivery and copies all of its
+bytes into the sender's private `work/payload/`; the target verifies the
+complete set (per-artifact size and full-byte SHA-256) before its single
+atomic switch and keeps a receipt per activated id.
+
+```python
+from pathlib import Path
+from artifact_release import ReleaseSender, ReleaseTarget
+
+LIMIT = 2 * 1024 * 1024          # release_limit: 1 byte .. 4 MiB
+# Create the ArtifactChecks gate with byte_budget >= 3 * LIMIT and keep each
+# CI generation's total artifact size at or below LIMIT.
+sender = ReleaseSender(gate, Path("deploy/sender-work"), release_limit=LIMIT)
+target = ReleaseTarget(Path("deploy/target-root"), release_limit=LIMIT)
+
+# Bind the latest successful CI publication.  Its bytes are copied and
+# hash-checked into deploy/sender-work/payload now; later CI publications and
+# the gate's own blob garbage collection cannot change this delivery.
+sender.begin("release-2026-12-01", expected_active="base")
+
+while True:
+    try:
+        status = sender.advance(target)   # ReleaseTarget or any proxy with install()
+    except OSError as exc:
+        # Link failure - including the case where the target committed and the
+        # acknowledgement was lost.  The todo and its bytes stay in work/;
+        # retry from block zero, also after reopening both dirs in a new process.
+        print("transport failed, retrying:", exc)
+        continue
+    except ValueError as exc:
+        # The received bytes violated size/hash/block rules.  The todo is kept
+        # as well; repair the transport or the candidate and call advance again.
+        print("invalid delivery:", exc)
+        raise
+    if status == "idle":
+        break
+    if status == "conflict":
+        # expected_active is no longer the target's current id.  Bind a fresh
+        # release with begin(new_id, expected_active=target.active()).
+        print("stale predecessor; current active:", target.active())
+        break
+    # "activated"         -> switched and the receipt is durable
+    # "already_activated" -> same id + same predecessor + same manifest as a
+    #                        stored receipt; the block stream is not read and
+    #                        the current deployment is not rolled back
+    print(status, "active =", target.active())
+    break
+```
+
+The target side can also be driven directly by a custom transport:
+
+```python
+# manifest: {artifact_name: (size, sha256_of_full_bytes)}
+# blocks:   an iterable of (name, bytes); names may interleave, same-name
+#           chunks concatenate in order, each chunk is 1..65536 bytes, and a
+#           zero-byte artifact is declared in the manifest with no blocks.
+status = target.install(release_id, expected_active, manifest, blocks)
+# -> "activated" | "already_activated" | "conflict"; ValueError on bad identity,
+#    manifest or content; exceptions while reading blocks (e.g. OSError) propagate.
+```
+
+Contract details:
+
+- `release_limit` is 1 byte–4 MiB; a delivery lists at most four artifacts,
+  each at most the CI per-artifact limit of 1 MiB, with valid
+  `artifact_checks` names (`^[A-Za-z0-9_-]{1,32}$`), and total size at most
+  `release_limit`. Zero-byte artifacts are supported. Release ids use the
+  same alphabet and length.
+- The caller reserves `byte_budget >= 3 * release_limit` for the gate and
+  keeps every CI run's old and new generations within `release_limit`; the
+  sender's `work` and target's `root` are private directories never inside the
+  CI `store`. Sender artifact bytes exist only under `store/payload/` (the
+  gate's) or `work/payload/`, including temp copies; each tree's ordinary
+  files are summed by `st_size` and deduped by `(device, inode)`, staying
+  within `byte_budget` and `release_limit` respectively.
+- Each `work` has at most one pending delivery and is used by serialized
+  calls; `begin` is serialized with CI runs on the same store, while an
+  `advance` transfer reads only `work/payload` and never takes the CI batch
+  lock, so a started transfer does not block the CI entry point.
+- A target has at most one writer (an `fcntl` lock around `install`);
+  `active()` returns the current release id or `None` on an empty target, and
+  `read_active(name, offset=0, size=65536)` follows `read_published`
+  offset/chunk/`KeyError` semantics. Before the final pointer switch and
+  after any failure, the previous deployment keeps serving reads; failed
+  candidate bytes under `root/staging` are discarded. At most sixteen
+  successful release receipts are kept per target within the caller's usage
+  range; replays of a receipt return `already_activated` without reading
+  blocks.
+- After `activated`, `already_activated`, or `conflict`, `advance` ends the
+  pending delivery and deletes only the sender's copies in `work/payload`;
+  `OSError`/`ValueError` keep the todo for retry. State and receipts survive
+  closing and reopening the directories in a new process.
+
+A self-contained runnable demo (tiny CI generator publishing `bundle` and
+`schema`, base deployment, a failing first transport, retry, lost-duplicate
+replay and stale-predecessor conflict) is in `release_demo.py`:
+
+```sh
+python3 -B release_demo.py
+```
+
+The acceptance scenario — two full-`release_limit` CI generations published
+while a transfer is parked after one real target block, both byte-usage
+accounts checked during the runs and after the interrupt, a new-process
+reopen, a same-length replaced-byte rejection, a committed release with a
+lost answer followed by a `hotfix` deployment and `already_activated` replay,
+and a stale-predecessor `conflict` — runs via
+`python3 -B -m unittest test_artifact_release`.
+
 ## Reproducing a failure with change groups
 
 `check_repro.Reproducer` hands a change author a set of change groups that
