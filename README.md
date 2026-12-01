@@ -17,6 +17,96 @@ python3 -m venv .venv
 initial=('check_decode.py', 'check_encode.py') failed=('check_encode.py',) fallback=('check_decode.py', 'check_encode.py')
 ```
 
+## Managed check trees with delegation
+
+Pass `managed=True` to supervise a whole process tree per root check. Root
+scripts stay listed in `suite` (at most 64), and any managed script may call
+`delegate` from its main thread to schedule another project `.py` file. The
+runner — never the script — starts the delegated process, so an ancestor can
+return before its grandchildren and they are still collected.
+
+```python
+from impact import Checks, delegate
+
+# a_tree.py:     from impact import delegate
+#                delegate("middle.py")
+# middle.py:     from impact import delegate
+#                delegate("leaf.py")
+# leaf.py:       import leaf_dep          # runs after both ancestors exited
+#                leaf_dep.value()
+# z_other.py:    import other_dep
+#                other_dep.value()
+
+checks = Checks(project, project / "coverage.json",
+                ("a_tree.py", "z_other.py"), managed=True)
+print(checks.run(set()))
+# Run(selected=('a_tree.py', 'z_other.py'), failed=())
+```
+
+Delegation rules: `delegate(path)` accepts a canonical project-relative
+POSIX path of at most 240 UTF-8 bytes that resolves inside the project,
+returns `None` without waiting, and runs the two calls separately even when
+the same path is delegated twice. Each root accepts at most 32 delegations
+and a tree depth of 8 (the root is depth 0). Invalid or over-limit calls
+raise `ValueError` and fail the associated root even when the script catches
+the exception; calling `delegate` outside a managed process raises
+`RuntimeError`. One five-second deadline shared by the whole tree starts
+when the root process starts, and no managed script may launch after it.
+A nonzero `SystemExit`, an uncaught exception, an abnormal process exit, a
+missing completion result, or a managed call that is still running at the
+deadline fails the root; the runner then kills every still-running
+descendant before `run` returns, while the other selected roots keep
+running in suite order.
+
+Coverage records every project Python path executed on a managed process's
+main thread, across the root and all of its descendants (at most 4096
+distinct paths per root). When a script triggers Python's
+`subprocess.Popen` audit event — including `subprocess.run` and including
+attempts the script catches — the root is recorded as coverage-incomplete.
+The paths actually seen are still recorded. Managed delegation itself does
+not go through `subprocess.Popen`, so it never marks coverage incomplete.
+
+### When selection falls back to the full suite
+
+The first managed run, a mode switch, a changed root set, an unknown
+changed path, or a catalog without managed coverage information selects
+every root and rebuilds the evidence in one successful full run. With a
+usable catalog, a complete root reruns only when a change intersects its
+saved paths. An incomplete root is selected alone on every non-empty
+change, even when the changed paths are known and disjoint from its last
+observation; incomplete coverage never forces the other, complete roots to
+rerun. Once that root later completes a full tree, precise selection is
+restored. A run with no changes and a matching catalog starts nothing.
+
+```python
+# After the successful run above:
+checks.run({"leaf_dep.py"})   # Run(selected=('a_tree.py',), failed=())
+checks.run({"other_dep.py"})  # Run(selected=('z_other.py',), failed=())
+
+# If leaf.py starts an external program with subprocess.run, the next
+# successful run stores a_tree.py as coverage-incomplete; any later
+# non-empty change then selects it alongside the roots whose paths match.
+checks.run({"other_dep.py"})  # Run(selected=('a_tree.py', 'z_other.py'), failed=())
+```
+
+### Retrying after a root failure
+
+A failed batch never replaces the catalog: the entire last successful
+coverage, including observations from sibling roots in the same batch,
+stays in force. Fix the failing script and call `run` again — selection
+still follows the previous successful evidence, and a fully successful
+batch publishes the new observations atomically.
+
+```python
+while True:
+    result = checks.run(changed=collect_changed_paths())
+    if not result.failed:
+        break
+    # Fix the scripts named in result.failed, then retry against the
+    # still-valid catalog from the last fully successful batch.
+```
+
+
 ## Artifact pipelines
 
 Some checks emit data that later checks consume (for example a generator
