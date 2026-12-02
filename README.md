@@ -354,6 +354,118 @@ lost answer followed by a `hotfix` deployment and `already_activated` replay,
 and a stale-predecessor `conflict` — runs via
 `python3 -B -m unittest test_artifact_release`.
 
+## Connection-aware rolling rollouts with `traffic_rollout`
+
+`artifact_release` moves one approved delivery onto one target.  A fleet of
+several replicas needs one more layer: old connections keep using the current
+version while new customers land on the candidate, each replica has a fixed
+number of connection seats, and a new version may drop a protocol or make two
+protocols contend for the same spare seat.  `traffic_rollout.TrafficRollout`
+owns the in-memory admission state of the fleet (at most eight replicas, four
+protocols) and drives the real `ReleaseTarget.install` for one candidate at a
+time.
+
+Every participating version declares the protocols it supports in a
+`protocols` artifact: one ASCII protocol name per line, lexicographically
+sorted and duplicate-free.  Replicas are given as
+`{name: (ReleaseTarget, seats)}`, candidates as
+`{replica: (release_id, protocols, manifest, blocks_factory)}`, and `minima`
+maps each protocol to the guaranteed number of simultaneously connectable
+sessions.  Already-established connections are registered through
+`sessions={id: (replica, protocol)}`; the same registration is used when the
+object is rebuilt in a new process, since session state stays in memory while
+the activated data lives in the target directories.
+
+```python
+from pathlib import Path
+from traffic_rollout import TrafficRollout
+
+# Each target already has an active version whose `protocols` artifact lists
+# the protocols it supports; candidate manifests must contain a `protocols`
+# artifact whose size and SHA-256 match the declared candidate protocols.
+rollout = TrafficRollout(
+    replicas={
+        "amber": (amber_target, 3),
+        "blue":  (blue_target, 3),
+        "green": (green_target, 1),
+    },
+    candidates={
+        "amber": ("amber-new", ["v1", "v2"], amber_manifest, amber_blocks),
+        "blue":  ("blue-new", ["v2"],       blue_manifest,  blue_blocks),
+    },
+    minima={"v1": 2, "v2": 2},
+    sessions={"long-conn": ("amber", "v1")},   # sticky: stays on amber until release
+)
+```
+
+Sessions are sticky and every routing decision keeps the minima *jointly*
+feasible: the still-missing guaranteed connections of all protocols must be
+plannable onto free seats at the same time, where one free seat backs at most
+one connection.  The check is a max-flow over the protocol-to-replica graph,
+so two protocols that individually look placeable but both need one replica's
+last seat are treated as conflicting.
+
+```python
+replica = rollout.acquire("session-7", "v2")   # books one real seat, or None
+rollout.acquire("session-7", "v2")             # repeat -> the same replica
+rollout.acquire("session-7", "v1")             # ValueError: id cannot switch protocol
+rollout.release("session-7")                   # unknown ids are no-ops
+```
+
+`advance()` installs one candidate per call and returns
+`("installed", replica)`, `("blocked", None)` or `("complete", None)`.  A
+replica is only selected when the minima stay feasible both while its intake
+narrows to the protocols shared with the candidate (removed protocols stop
+taking new sessions immediately) and after the switch, and when every session
+already pinned to it remains supported.  A conservative `blocked` never calls
+the block factory and never touches the active version.  The block stream
+runs outside the routing lock, so `acquire`/`release` - including calls made
+from inside the block factory or its iterator - keep completing while bytes
+are flowing.  A mid-stream `OSError` or a content `ValueError` propagates, the
+replica returns to normal admission on its still-active version, and the same
+candidate retries from block zero.
+
+```python
+while True:
+    try:
+        verdict = rollout.advance()
+    except OSError as exc:
+        # Slow or interrupted download: nothing switched; retry later while
+        # the other replicas keep accepting and leaving connections.
+        log.warning("transfer interrupted, will retry: %s", exc)
+        continue
+    if verdict == ("complete", None):
+        break
+    if verdict == ("blocked", None):
+        # No safe move right now (for example a pinned session uses a protocol
+        # the candidate removes).  Wait for sessions to leave, then retry.
+        time.sleep(backoff())
+        continue
+    # ("installed", replica): the target's active id really switched.
+```
+
+Invalid configuration, over-capacity or protocol-mismatched session
+registration, and an initial state that cannot meet the minima raise
+`ValueError` before any transfer starts or any active version changes.
+Boolean values are rejected wherever an integer is required.  A candidate id
+that is already active with the same version is treated as installed without
+invoking its block factory.
+
+A self-contained runnable example (sticky session registration, a
+`blocked` answer that takes no blocks, a mid-delivery `OSError` followed by a
+fresh retry, and the final minima refill) is in `rollout_demo.py`:
+
+```sh
+python3 -B rollout_demo.py
+```
+
+The acceptance scenarios - the full amber/blue/green narrative with a real
+interrupted transfer, concurrent routing from another thread while the block
+stream is parked, both conservative `blocked` decisions (a pinned removed
+protocol and two protocols contending for one seat), and rejected content
+that retries successfully - run via
+`python3 -B -m unittest test_traffic_rollout`.
+
 ## Reproducing a failure with change groups
 
 `check_repro.Reproducer` hands a change author a set of change groups that
